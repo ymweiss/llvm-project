@@ -166,6 +166,85 @@ static DenseI32ArrayAttr maybeConstantDimsAttr(gpu::KernelDim3 dims) {
   return DenseI32ArrayAttr::get(ctx, constants);
 }
 
+/// Trace a value back to its source function argument, if any.
+/// Returns the function argument number, or -1 if not traceable.
+static int traceToFunctionArg(Value v, func::FuncOp func) {
+  // Direct function argument
+  if (auto blockArg = dyn_cast<BlockArgument>(v)) {
+    if (blockArg.getOwner() == &func.getBody().front())
+      return blockArg.getArgNumber();
+  }
+
+  // Check if this is a simple cast/conversion from a function arg
+  if (auto defOp = v.getDefiningOp()) {
+    // Handle common casts: index_cast, etc.
+    if (auto castOp = dyn_cast<arith::IndexCastOp>(defOp)) {
+      return traceToFunctionArg(castOp.getIn(), func);
+    }
+    if (auto castOp = dyn_cast<arith::IndexCastUIOp>(defOp)) {
+      return traceToFunctionArg(castOp.getIn(), func);
+    }
+    if (auto castOp = dyn_cast<arith::ExtSIOp>(defOp)) {
+      return traceToFunctionArg(castOp.getIn(), func);
+    }
+    if (auto castOp = dyn_cast<arith::ExtUIOp>(defOp)) {
+      return traceToFunctionArg(castOp.getIn(), func);
+    }
+    if (auto castOp = dyn_cast<arith::TruncIOp>(defOp)) {
+      return traceToFunctionArg(castOp.getIn(), func);
+    }
+  }
+
+  return -1;  // Not traceable
+}
+
+/// Sort operands to match the order they appear in the enclosing function's
+/// parameter list and record the mapping. This preserves the original argument
+/// order from the host wrapper function, which is important for Vortex and
+/// other backends that require matching host-device argument order.
+///
+/// Returns a vector where result[kernel_arg_idx] = original_func_arg_idx,
+/// or -1 if the kernel arg doesn't trace to a function arg.
+static SmallVector<int64_t> sortOperandsByFunctionOrder(
+    SetVector<Value> &operands, func::FuncOp enclosingFunc) {
+  // Map each operand to its traced function arg position
+  DenseMap<Value, int> argOrder;
+  for (Value v : operands) {
+    int argNum = traceToFunctionArg(v, enclosingFunc);
+    argOrder[v] = argNum;
+  }
+
+  // Stable sort operands: values traceable to func args first (in order),
+  // then other values
+  SmallVector<Value> sorted(operands.begin(), operands.end());
+  llvm::stable_sort(sorted, [&](Value a, Value b) {
+    int orderA = argOrder[a];
+    int orderB = argOrder[b];
+    bool aTraceable = (orderA >= 0);
+    bool bTraceable = (orderB >= 0);
+    if (aTraceable && bTraceable)
+      return orderA < orderB;
+    if (aTraceable)
+      return true;
+    if (bTraceable)
+      return false;
+    return false; // preserve relative order for non-traceable values
+  });
+
+  // Build the mapping: kernel_arg_idx -> original_func_arg_idx
+  SmallVector<int64_t> mapping;
+  mapping.reserve(sorted.size());
+  for (Value v : sorted) {
+    mapping.push_back(argOrder[v]);
+  }
+
+  operands.clear();
+  for (auto v : sorted)
+    operands.insert(v);
+
+  return mapping;
+}
+
 /// Outline the `gpu.launch` operation body into a kernel function. Replace
 /// `gpu.terminator` operations by `gpu.return` in the generated function.
 /// Set block and grid size bounds if known.
@@ -181,6 +260,13 @@ static gpu::GPUFuncOp outlineKernelFuncImpl(gpu::LaunchOp launchOp,
   // Identify uses from values defined outside of the scope of the launch
   // operation.
   getUsedValuesDefinedAbove(launchOpBody, operands);
+
+  // Sort operands to match the enclosing function's argument order and
+  // record the mapping. This is critical for backends like Vortex that
+  // require matching host-device argument order.
+  SmallVector<int64_t> argMapping;
+  if (auto enclosingFunc = launchOp->getParentOfType<func::FuncOp>())
+    argMapping = sortOperandsByFunctionOrder(operands, enclosingFunc);
 
   // Create the gpu.func operation.
   SmallVector<Type, 4> kernelOperandTypes;
@@ -208,6 +294,16 @@ static gpu::GPUFuncOp outlineKernelFuncImpl(gpu::LaunchOp launchOp,
           maybeConstantDimsAttr(launchOp.getGridSizeOperandValues()))
     outlinedFunc->setAttr(gpu::GPUFuncOp::getKnownGridSizeAttrName(),
                           gridBounds);
+
+  // Record the mapping from kernel args to original function args.
+  // This is critical for backends that need to match host-device arg order.
+  // Format: kernel_arg_mapping[kernel_idx] = host_func_arg_idx, or -1 if
+  // the kernel arg doesn't trace back to a host function arg.
+  if (!argMapping.empty()) {
+    outlinedFunc->setAttr("kernel_arg_mapping",
+                          DenseI64ArrayAttr::get(builder.getContext(),
+                                                 argMapping));
+  }
 
   IRMapping map;
 
