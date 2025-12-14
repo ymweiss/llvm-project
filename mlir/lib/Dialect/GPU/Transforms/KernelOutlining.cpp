@@ -305,6 +305,18 @@ static gpu::GPUFuncOp outlineKernelFuncImpl(gpu::LaunchOp launchOp,
                                                  argMapping));
   }
 
+  // Copy vortex-specific attributes from the launch op to the outlined kernel.
+  // These attributes contain argument marshalling metadata needed for Vortex.
+  if (auto vortexKernelArgs = launchOp->getAttr("vortex.kernel_args")) {
+    outlinedFunc->setAttr("vortex.kernel_args", vortexKernelArgs);
+  }
+  if (auto vortexKernelArgsSize = launchOp->getAttr("vortex.kernel_args_size")) {
+    outlinedFunc->setAttr("vortex.kernel_args_size", vortexKernelArgsSize);
+  }
+  if (auto vortexKernelName = launchOp->getAttr("vortex.kernel_name")) {
+    outlinedFunc->setAttr("vortex.kernel_name", vortexKernelName);
+  }
+
   IRMapping map;
 
   // Map the arguments corresponding to the launch parameters like blockIdx,
@@ -450,9 +462,18 @@ public:
       Block::iterator insertPt(func->getNextNode());
       auto funcWalkResult = func.walk([&](gpu::LaunchOp op) {
         SetVector<Value> operands;
-        std::string kernelFnName =
-            Twine(op->getParentOfType<func::FuncOp>().getName(), "_kernel")
-                .str();
+        std::string kernelFnName;
+
+        // If the launch op has a vortex.kernel_name attribute, use that
+        // for the kernel name. This ensures the binary name matches what
+        // the host-side hipLaunchKernelGGL macro expects.
+        if (auto kernelNameAttr = op->getAttrOfType<StringAttr>("vortex.kernel_name")) {
+          kernelFnName = kernelNameAttr.getValue().str();
+        } else {
+          kernelFnName =
+              Twine(op->getParentOfType<func::FuncOp>().getName(), "_kernel")
+                  .str();
+        }
 
         gpu::GPUFuncOp outlinedFunc =
             outlineKernelFuncImpl(op, kernelFnName, operands);
