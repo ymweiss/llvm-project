@@ -198,6 +198,185 @@ static int traceToFunctionArg(Value v, func::FuncOp func) {
   return -1;  // Not traceable
 }
 
+/// Check if a value is derived from a GPU dimension operation (block_dim or
+/// grid_dim), or from a dim3 array load, possibly through casts.
+/// For dim3 arrays: the 5th function arg is typically grid dims, 6th is block dims.
+/// Returns 0 for dim x, 1 for dim y, 2 for dim z, -1 if not a dim.
+static int getGpuDimIndex(Value v, bool checkBlockDim) {
+  while (v) {
+    if (auto defOp = v.getDefiningOp()) {
+      // Check for gpu.block_dim or gpu.grid_dim
+      if (checkBlockDim) {
+        if (auto blockDimOp = dyn_cast<gpu::BlockDimOp>(defOp)) {
+          switch (blockDimOp.getDimension()) {
+          case gpu::Dimension::x: return 0;
+          case gpu::Dimension::y: return 1;
+          case gpu::Dimension::z: return 2;
+          }
+        }
+      } else {
+        if (auto gridDimOp = dyn_cast<gpu::GridDimOp>(defOp)) {
+          switch (gridDimOp.getDimension()) {
+          case gpu::Dimension::x: return 0;
+          case gpu::Dimension::y: return 1;
+          case gpu::Dimension::z: return 2;
+          }
+        }
+      }
+
+      // Check for memref load from dim3 array (common in HIP wrapper functions)
+      // Pattern: memref.load %arg[%c0, %idx] : memref<?x3xi32>
+      // where arg4 is typically gridDim, arg5 is blockDim
+      if (auto loadOp = dyn_cast<memref::LoadOp>(defOp)) {
+        Value memref = loadOp.getMemRef();
+        auto indices = loadOp.getIndices();
+
+        // Check if loading from a dim3 array (second dim should be constant 0,1,2)
+        if (indices.size() == 2) {
+          APInt idx;
+          if (matchPattern(indices[1], m_ConstantInt(&idx))) {
+            // Check if memref is a block arg (function parameter)
+            if (auto blockArg = dyn_cast<BlockArgument>(memref)) {
+              unsigned argNum = blockArg.getArgNumber();
+              // In HIP wrappers: arg4=gridDim, arg5=blockDim typically
+              // Check by name or position
+              if ((checkBlockDim && argNum == 5) || (!checkBlockDim && argNum == 4)) {
+                return idx.getLimitedValue(3);
+              }
+            }
+          }
+        }
+      }
+
+      // Trace through casts
+      if (auto castOp = dyn_cast<arith::IndexCastOp>(defOp)) {
+        v = castOp.getIn();
+        continue;
+      }
+      if (auto castOp = dyn_cast<arith::IndexCastUIOp>(defOp)) {
+        v = castOp.getIn();
+        continue;
+      }
+      if (auto castOp = dyn_cast<arith::TruncIOp>(defOp)) {
+        v = castOp.getIn();
+        continue;
+      }
+    }
+    break;
+  }
+  return -1;
+}
+
+/// Check if a value is derived from block_dim or grid_dim (wrapper around getGpuDimIndex)
+static bool isGpuDimOp(Value v, bool checkBlockDim) {
+  return getGpuDimIndex(v, checkBlockDim) >= 0;
+}
+
+/// Check if a value is a constant with value 2.
+static bool isConstantTwo(Value v) {
+  APInt constVal;
+  if (matchPattern(v, m_ConstantInt(&constVal)))
+    return constVal == 2;
+  return false;
+}
+
+/// Infer the semantic meaning of a synthetic kernel argument by analyzing its
+/// defining operations. Returns a string describing the semantic, or empty
+/// string if unknown.
+static StringRef inferSyntheticSemantic(Value v) {
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp)
+    return "";
+
+  // Trace through casts to find the underlying operation
+  Value traced = v;
+  while (traced) {
+    Operation *op = traced.getDefiningOp();
+    if (!op)
+      break;
+
+    // Direct gpu.block_dim
+    if (auto blockDimOp = dyn_cast<gpu::BlockDimOp>(op)) {
+      switch (blockDimOp.getDimension()) {
+      case gpu::Dimension::x:
+        return "blockDim.x";
+      case gpu::Dimension::y:
+        return "blockDim.y";
+      case gpu::Dimension::z:
+        return "blockDim.z";
+      }
+    }
+
+    // Direct gpu.grid_dim
+    if (auto gridDimOp = dyn_cast<gpu::GridDimOp>(op)) {
+      switch (gridDimOp.getDimension()) {
+      case gpu::Dimension::x:
+        return "gridDim.x";
+      case gpu::Dimension::y:
+        return "gridDim.y";
+      case gpu::Dimension::z:
+        return "gridDim.z";
+      }
+    }
+
+    // Check for memref load from dim3 array (HIP wrapper pattern)
+    // This is direct blockDim.x or gridDim.x loaded from the dim3 memref
+    int blockIdx = getGpuDimIndex(traced, true);
+    if (blockIdx >= 0) {
+      switch (blockIdx) {
+      case 0: return "blockDim.x";
+      case 1: return "blockDim.y";
+      case 2: return "blockDim.z";
+      }
+    }
+    int gridIdx = getGpuDimIndex(traced, false);
+    if (gridIdx >= 0) {
+      switch (gridIdx) {
+      case 0: return "gridDim.x";
+      case 1: return "gridDim.y";
+      case 2: return "gridDim.z";
+      }
+    }
+
+    // muli(gridDim, blockDim) or muli(blockDim, gridDim) → totalThreads
+    if (auto muliOp = dyn_cast<arith::MulIOp>(op)) {
+      Value lhs = muliOp.getLhs();
+      Value rhs = muliOp.getRhs();
+      if ((isGpuDimOp(lhs, false) && isGpuDimOp(rhs, true)) ||
+          (isGpuDimOp(lhs, true) && isGpuDimOp(rhs, false))) {
+        return "totalThreads";
+      }
+    }
+
+    // divui(blockDim, 2) or divsi(blockDim, 2) → blockDim/2
+    if (auto divOp = dyn_cast<arith::DivUIOp>(op)) {
+      if (isGpuDimOp(divOp.getLhs(), true) && isConstantTwo(divOp.getRhs()))
+        return "blockDim/2";
+    }
+    if (auto divOp = dyn_cast<arith::DivSIOp>(op)) {
+      if (isGpuDimOp(divOp.getLhs(), true) && isConstantTwo(divOp.getRhs()))
+        return "blockDim/2";
+    }
+
+    // Trace through casts
+    if (auto castOp = dyn_cast<arith::IndexCastOp>(op)) {
+      traced = castOp.getIn();
+      continue;
+    }
+    if (auto castOp = dyn_cast<arith::IndexCastUIOp>(op)) {
+      traced = castOp.getIn();
+      continue;
+    }
+    if (auto castOp = dyn_cast<arith::TruncIOp>(op)) {
+      traced = castOp.getIn();
+      continue;
+    }
+    break;
+  }
+
+  return ""; // Unknown semantic
+}
+
 /// Sort operands to match the order they appear in the enclosing function's
 /// parameter list and record the mapping. This preserves the original argument
 /// order from the host wrapper function, which is important for Vortex and
@@ -212,6 +391,30 @@ static SmallVector<int64_t> sortOperandsByFunctionOrder(
   for (Value v : operands) {
     int argNum = traceToFunctionArg(v, enclosingFunc);
     argOrder[v] = argNum;
+  }
+
+  // Check if any operands successfully traced to function args
+  bool anyTraceable = false;
+  for (const auto &kv : argOrder) {
+    if (kv.second >= 0) {
+      anyTraceable = true;
+      break;
+    }
+  }
+
+  // If NO operands trace to function args (e.g., kernel launched from main()
+  // with local variables), DON'T sort - preserve the original order from
+  // getUsedValuesDefinedAbove(). This order matches the kernel body's use
+  // order, which should match the original HIP kernel parameter order.
+  // Sorting non-traceable values could scramble the argument order.
+  if (!anyTraceable) {
+    // Build mapping with all -1 (non-traceable)
+    SmallVector<int64_t> mapping;
+    mapping.reserve(operands.size());
+    for (size_t i = 0; i < operands.size(); ++i) {
+      mapping.push_back(-1);
+    }
+    return mapping;
   }
 
   // Stable sort operands: values traceable to func args first (in order),
@@ -303,6 +506,21 @@ static gpu::GPUFuncOp outlineKernelFuncImpl(gpu::LaunchOp launchOp,
     outlinedFunc->setAttr("kernel_arg_mapping",
                           DenseI64ArrayAttr::get(builder.getContext(),
                                                  argMapping));
+
+    // For synthetic arguments (mapping == -1), try to infer their semantic
+    // meaning from how they were computed. This helps downstream passes like
+    // GenerateVortexMain assign correct values to synthetic kernel args.
+    SmallVector<Value> operandVec(operands.begin(), operands.end());
+    for (size_t i = 0; i < argMapping.size() && i < operandVec.size(); ++i) {
+      if (argMapping[i] == -1) {
+        StringRef semantic = inferSyntheticSemantic(operandVec[i]);
+        if (!semantic.empty()) {
+          outlinedFunc.setArgAttr(
+              i, "vortex.synthetic_semantic",
+              builder.getStringAttr(semantic));
+        }
+      }
+    }
   }
 
   // Copy vortex-specific attributes from the launch op to the outlined kernel.
@@ -461,6 +679,18 @@ public:
       // Insert just after the function.
       Block::iterator insertPt(func->getNextNode());
       auto funcWalkResult = func.walk([&](gpu::LaunchOp op) {
+        // Skip outlining for launch wrappers - these are host-side wrappers
+        // that call the kernel via gpu.launch_func after outlining is done.
+        // The wrapper's gpu.launch will be converted to gpu.launch_func
+        // by a separate pass (ConvertLaunchWrapperToLaunchFunc).
+        if (op->hasAttr("polygeist.launch_wrapper")) {
+          llvm::errs() << "[KernelOutlining] Skipping wrapper launch in function: "
+                       << func.getName() << "\n";
+          return WalkResult::advance();
+        }
+        llvm::errs() << "[KernelOutlining] Outlining launch in function: "
+                     << func.getName() << "\n";
+
         SetVector<Value> operands;
         std::string kernelFnName;
 
